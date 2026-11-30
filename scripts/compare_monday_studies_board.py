@@ -46,6 +46,18 @@ _SECTION_HEADER_ROWS = [
     "Pending assessment results",
 ]
 
+# Extra columns written alongside "key" in new_studies.csv (Monday display names).
+_NEW_STUDY_DETAIL_COLUMNS = [
+    "Most Recent Appl_ID",
+    "HDP appl_ID",
+    "Project #",
+    "Title",
+    "study_type",
+    "Research Focus",
+    "Contact PI",
+    "Contact Email",
+]
+
 
 # ---------------------------------------------------------------------------
 # Inputs
@@ -122,7 +134,10 @@ def compare_boards(new_board: pd.DataFrame, monday_board: pd.DataFrame, output_d
         len(missing_from_new),
     )
     if len(new_studies):
-        new_studies[["key"]].to_csv(output_dir / "new_studies.csv", index=False)
+        # Context columns so a new study can be identified without opening the
+        # full board; any column absent from this run's board is just skipped.
+        detail_cols = [c for c in _NEW_STUDY_DETAIL_COLUMNS if c in new_studies.columns]
+        new_studies[["key"] + detail_cols].to_csv(output_dir / "new_studies.csv", index=False)
     if len(missing_from_new):
         missing_from_new[["Name"]].to_csv(output_dir / "missing_from_new_board.csv", index=False)
         logger.warning("Missing from new board:\n%s", missing_from_new[["Name"]].to_string(index=False))
