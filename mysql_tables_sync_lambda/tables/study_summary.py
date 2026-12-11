@@ -6,7 +6,11 @@ research_networks, engagement_flags, and po_emails into one denormalized
 row per study (keyed by HDPID / appl_id).
 
 This replaces the old monday_studies_mysql table. The table name is
-configurable via STUDY_SUMMARY_TABLE_NAME env var (default: study_summary_test).
+configurable via STUDY_SUMMARY_TABLE_NAME env var (default: study_summary).
+Unlike the tables it reads from (reporter, research_networks, etc.), this
+table's own database is always just DB_NAME -- it is NOT part of the
+tempspace/healstudies split (see _run_study_summary() in lambda_function.py;
+_resolve_db_name() is never called for "study_summary" itself).
 """
 
 import logging
@@ -264,6 +268,13 @@ def _build_study_summary(
     f_engagement = _create_subset(engagement_df,      ["appl_id"],               RENAME_DICT)
     f_po_emails  = _create_subset(po_emails_df,       ["appl_id"],               RENAME_DICT)
 
+    # HEAL-Related is decided by whether the appl_id is listed in `awards` at
+    # all (see _prepare_for_mysql), so after the merge only an unlisted appl_id
+    # may be missing a value. A NULL heal_funded on a listed award must not
+    # look the same.
+    if "HEAL-Related" in f_awards.columns:
+        f_awards["HEAL-Related"] = f_awards["HEAL-Related"].fillna("0")
+
     if "Research Network" in f_resnet.columns:
         f_resnet["Research Network"] = [
             k.upper() if not pd.isna(k) else "" for k in f_resnet["Research Network"]
@@ -393,9 +404,14 @@ def _prepare_for_mysql(df: pd.DataFrame) -> pd.DataFrame:
     if "Archived" in d.columns:
         d["Archived"] = ["archived" if a == "archived" else "n" for a in d["Archived"]]
 
+    # "HEAL-Related" does NOT mean HEAL-funded. It marks studies that are related
+    # to HEAL but are not on the HEAL awards list: Y when the study (not CTN) has
+    # no row in `awards`, whatever heal_funded says for listed awards. Same rule
+    # as scripts/monday_board_update.py. Do not change it to heal_funded == 1,
+    # which inverts the flag.
     if "HEAL-Related" in d.columns:
         d["HEAL-Related"] = [
-            "Y" if (st != "CTN" and pd.notna(a) and float(a) == 1) else "N"
+            "Y" if (st != "CTN" and pd.isna(a)) else "N"
             for st, a in d[["study_type", "HEAL-Related"]].values
         ]
 
