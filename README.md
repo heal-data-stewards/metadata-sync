@@ -30,7 +30,7 @@ Each folder is one AWS Lambda with a flat layout, and the entry point is always 
 |---|---|---|
 | `mysql_tables_sync_lambda/` | `mysql_tables_sync` | Builds the MySQL tables. Event `{"table": "<name>"}` runs one table, and `{}` or `{"table": "all"}` runs all of them in dependency order. One module per table lives in `tables/` (`reporter`, `research_networks`, `mysql_merge`, `reporter_dqaudit`, `study_lookup_table`, `engagement_flags`, `alldata`, `study_summary`, plus the report builders `qc_report`, `gtd_targets`, `study_metrics`). Table order matters. See `TABLE_REGISTRY` in `lambda_function.py`. `reporter_lib/` is the RePORTER award segmenter this Lambda uses. |
 | `query_mysql_tables_lambda/` | `query_mysql_tables` | Read-only endpoint for named queries (`queries/study_summary.py`) and for downloading or triggering the S3 reports (`queries/reports.py`). The HEAL dashboard calls this. |
-| `monday_studies_board_lambda/` | `monday_studies_board` | Reads `study_summary`, restores Monday's column names, and writes `MondayStudiesBoard_<date>.xlsx` (plus row-limited batches) to S3. It never writes to monday.com. `studies_sync.py` holds the board-specific rules used by the API sync. |
+| `monday_studies_board_lambda/` | `monday_studies_board` | Reads `study_summary`, restores Monday's column names, and writes `MondayStudiesBoard_<date>.xlsx` (plus row-limited batches) to S3. If `MONDAY_BOARD_ID` is set it then syncs the board through the monday.com API (updates, new studies, studies marked for deletion) and reports the counts to Slack. It writes to the board only when `APPLY=true`. `studies_sync.py` holds the board rules, and `monday_api/` is the monday.com client. |
 | `monday_package_board_lambda/` | `monday_package_board` | Builds the Data Package and Data Reuse board files from the CDE mapping report, the platform determination sheet, and live MDS/HSS data, and writes them to S3. |
 
 Not in the deploy workflow:
@@ -41,12 +41,6 @@ Not in the deploy workflow:
 | `mds_data_sync/mds_data_sync_lambda/` | Pulls from the MDS, calculates CEDAR completion, and feeds the `progress_tracker` table. Deployed by hand as `heal_mds_data_sync`. |
 | `mds_data_sync/mds2mongo/` | Older MDS and RePORTER to MongoDB sync scripts. See its own README. |
 | `redcap_test_lambda/` | Experiment: fetches a REDCap report through its API. |
-
-### Shared library
-
-| Folder | What it is |
-|---|---|
-| `monday_api/` | monday.com GraphQL client, per-column-type comparison and encoding, and `plan_sync()` / `apply_plan()` for syncing a DataFrame onto a board. See `monday_api/README.md`. |
 
 ### Original table-building code (reference)
 
@@ -73,11 +67,11 @@ Run these by hand from the repo root. None are deployed.
 
 ### Monday Studies board update
 
-The monthly flow is: the Lambda writes the board file to S3, you download it, then use one of the tools below to push it to the board.
+The Lambda now does this sync itself. These tools are for running it by hand: the Lambda writes the board file to S3, you download it, then use one of the tools below to push it to the board.
 
 | Script | What it does |
 |---|---|
-| `sync_monday_studies_board.py` | **Current method.** Reads the live board through the API, backfills missing emails, compares it to the generated file, and writes audit CSVs. Only with `--apply` does it update changed cells, add new studies to `--new-group`, and move studies no longer in the data to `--missing-group`. Without `--apply` nothing changes on monday.com. Needs `MONDAY_API_TOKEN` (shell or `.env`). Run it as a dry run first, and use `--allow-production` for the production board. |
+| `sync_monday_studies_board.py` | **Current method (the Lambda uses the same code).** Reads the live board through the API, backfills missing emails, compares it to the generated file, and writes audit CSVs. Only with `--apply` does it update changed cells, add new studies to `--new-group`, and move studies no longer in the data to `--missing-group`. Without `--apply` nothing changes on monday.com. Needs `MONDAY_API_TOKEN` (shell or `.env`). Run it as a dry run first, and use `--allow-production` for the production board. |
 | `compare_monday_studies_board.py` | Older manual flow. Takes the Lambda's file and a UI export of the current board, backfills emails, and writes comparison and `new_studies.csv` files for upload through Monday's import. |
 | `monday_board_update_from_mysql.py` | Older version of the same idea. Reads `study_summary` from MySQL, compares it with a board export, and writes batched xlsx files for import. |
 | `monday_board_update.py` | Original version, built from the exported MySQL CSVs rather than `study_summary`. It is the reference for the board rules, for example the `HEAL-Related` definition. |
@@ -85,7 +79,7 @@ The monthly flow is: the Lambda writes the board file to S3, you download it, th
 
 ### Monday API helpers
 
-These are older stand-alone scripts. Each has an API key placeholder at the top that you edit in place and a board ID set in the script. Never commit a real key. For new work prefer `monday_api/`.
+These are older stand-alone scripts. Each has an API key placeholder at the top that you edit in place and a board ID set in the script. Never commit a real key. For new work prefer `monday_studies_board_lambda/monday_api/`.
 
 | Script | What it does |
 |---|---|

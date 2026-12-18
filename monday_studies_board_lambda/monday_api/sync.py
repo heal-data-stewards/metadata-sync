@@ -16,12 +16,13 @@ partial failure only does what is still left to do.
 """
 
 import logging
+import time
 from dataclasses import dataclass, field
 
 import pandas as pd
 
 from monday_api.client import MondayAPIError, MondayDailyLimitError
-from monday_api.columns import WRITABLE_TYPES, canonical, encode, is_blank
+from monday_api.columns import WRITABLE_TYPES, canonical, encode, is_blank, missing_label
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,7 @@ class SyncPlan:
     board_items: int
     mapped_columns: list = field(default_factory=list)
     data_columns_not_written: list = field(default_factory=list)
+    labels_to_create: dict = field(default_factory=dict)   # column title -> labels the board lacks
 
     def summary(self) -> dict:
         return {
@@ -64,6 +66,7 @@ class SyncPlan:
             "items_to_create": len(self.creates),
             "items_to_move": len(self.moves),
             "skipped": len(self.skipped),
+            "labels_to_create": sum(len(v) for v in self.labels_to_create.values()),
         }
 
 
@@ -130,6 +133,13 @@ def plan_sync(board, items: list, new_df: pd.DataFrame, config: SyncConfig) -> S
     mapped, not_written = _map_columns(board, new_df, config)
     updates, creates, moves, skipped = [], [], [], []
     update_values, create_values = {}, []
+    labels_to_create = {}
+
+    def note_label(name, value, column):
+        if config.create_missing_labels:
+            label = missing_label(value, column)
+            if label:
+                labels_to_create.setdefault(name, set()).add(label)
 
     def skip(key, reason, item_id="", column="", new_value=""):
         skipped.append({"key": key, "item_id": item_id, "column": column, "new_value": new_value, "reason": reason})
@@ -162,6 +172,7 @@ def plan_sync(board, items: list, new_df: pd.DataFrame, config: SyncConfig) -> S
                     skip(key, problem, column=name, new_value=row[name])
                 elif payload not in (None, ""):
                     values[column.id] = payload
+                    note_label(name, row[name], column)
             if config.board_key_column != NAME_COLUMN:
                 values[board.column_by_title(config.board_key_column).id] = key
             create_values.append((key, values))
@@ -192,6 +203,7 @@ def plan_sync(board, items: list, new_df: pd.DataFrame, config: SyncConfig) -> S
                 skip(key, problem, item_id=item.id, column=name, new_value=new)
                 continue
             update_values.setdefault(item.id, {})[column.id] = payload
+            note_label(name, new, column)
             updates.append({
                 "item_id": item.id, "key": key, "group": item.group_title,
                 "column": name, "column_id": column.id, "column_type": column.type,
@@ -223,6 +235,7 @@ def plan_sync(board, items: list, new_df: pd.DataFrame, config: SyncConfig) -> S
         board_items=len(items),
         mapped_columns=list(mapped),
         data_columns_not_written=not_written,
+        labels_to_create={name: sorted(labels) for name, labels in labels_to_create.items()},
     )
 
 
@@ -243,12 +256,37 @@ def check_plan(plan: SyncPlan, max_move_fraction: float) -> list:
 # Applying
 # ---------------------------------------------------------------------------
 
-def apply_plan(client, board, plan: SyncPlan, config: SyncConfig, limit: int | None = None) -> pd.DataFrame:
-    """
-    Write the plan to the board and return a log, one row per API write.
+@dataclass
+class ApplyResult:
+    log: pd.DataFrame
+    planned: int               # writes in the plan (after --limit)
+    stopped: str = ""          # "", "deadline" or "daily_limit": why the run ended early
 
-    A failed write is logged and the rest carry on. `limit` caps each of the
-    three kinds of change, for trying a plan out on a few items first.
+    @property
+    def attempted(self) -> int:
+        return len(self.log)
+
+    @property
+    def remaining(self) -> int:
+        return self.planned - self.attempted
+
+    @property
+    def failed(self) -> int:
+        return int((self.log["status"] == "error").sum())
+
+
+def apply_plan(client, board, plan: SyncPlan, config: SyncConfig, limit: int | None = None,
+               deadline: float | None = None) -> ApplyResult:
+    """
+    Write the plan to the board and return the log, one row per API write.
+
+    New items go first, then moves, then cell updates, so that if the run has
+    to stop early the structural changes are done and what is left is the long
+    tail of updates. A failed write is logged and the rest carry on. `limit`
+    caps each of the three kinds of change, for trying a plan out on a few
+    items first. `deadline` is a time.monotonic() value: once it has passed no
+    new write is started and the result says so. The plan is rebuilt from the
+    live board next run, which picks up whatever was left.
     """
     update_ids = list(plan.update_values)[:limit]
     create_rows = plan.create_values[:limit]
@@ -262,11 +300,6 @@ def apply_plan(client, board, plan: SyncPlan, config: SyncConfig, limit: int | N
             logger.info("Created group '%s'", title)
 
     tasks = [
-        ("update", item_id, "",
-         lambda i=item_id: client.change_column_values(
-             board.id, i, plan.update_values[i], config.create_missing_labels))
-        for item_id in update_ids
-    ] + [
         ("create", "", key,
          lambda k=key, v=values: client.create_item(
              board.id, k, group_ids[config.new_group], v, config.create_missing_labels))
@@ -275,11 +308,20 @@ def apply_plan(client, board, plan: SyncPlan, config: SyncConfig, limit: int | N
         ("move", move["item_id"], move["key"],
          lambda i=move["item_id"]: client.move_item(i, group_ids[config.missing_group]))
         for move in move_rows
+    ] + [
+        ("update", item_id, "",
+         lambda i=item_id: client.change_column_values(
+             board.id, i, plan.update_values[i], config.create_missing_labels))
+        for item_id in update_ids
     ]
 
     key_by_item = dict(zip(plan.updates["item_id"], plan.updates["key"]))
-    log = []
+    log, stopped = [], ""
     for n, (action, item_id, key, call) in enumerate(tasks, 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            logger.warning("Out of time after %d of %d writes", n - 1, len(tasks))
+            stopped = "deadline"
+            break
         entry = {"action": action, "item_id": item_id, "key": key or key_by_item.get(item_id, ""),
                  "status": "ok", "error": ""}
         try:
@@ -289,6 +331,7 @@ def apply_plan(client, board, plan: SyncPlan, config: SyncConfig, limit: int | N
         except MondayDailyLimitError as e:
             logger.error("Daily API limit reached after %d of %d writes", n - 1, len(tasks))
             log.append({**entry, "status": "error", "error": str(e)})
+            stopped = "daily_limit"
             break
         except MondayAPIError as e:
             logger.error("%s failed for %s: %s", action, entry["key"], e)
@@ -297,4 +340,5 @@ def apply_plan(client, board, plan: SyncPlan, config: SyncConfig, limit: int | N
         if n % 100 == 0:
             logger.info("  %d of %d writes done", n, len(tasks))
 
-    return pd.DataFrame(log, columns=["action", "item_id", "key", "status", "error"])
+    frame = pd.DataFrame(log, columns=["action", "item_id", "key", "status", "error"])
+    return ApplyResult(log=frame, planned=len(tasks), stopped=stopped)
