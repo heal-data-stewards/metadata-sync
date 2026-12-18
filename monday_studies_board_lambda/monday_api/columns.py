@@ -108,3 +108,11 @@ def encode(value, column, create_labels: bool = False) -> tuple:
         return None, None, "label does not exist on the board (see --create-missing-labels)"
 
     return None, None, f"column type '{kind}' is not writable"
+
+
+def missing_label(value, column) -> str | None:
+    """The status/dropdown label `encode` would ask monday to create for this value, if any."""
+    if column.type not in ("status", "dropdown") or is_blank(value):
+        return None
+    label = _text(value)
+    return None if label in column.labels else label

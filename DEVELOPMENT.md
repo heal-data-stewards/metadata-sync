@@ -53,9 +53,9 @@ The workflow is [.github/workflows/deploy-lambdas.yml](.github/workflows/deploy-
 
 - A deploy zips the whole Lambda folder and replaces the function code. It does not change the function's configuration, environment variables, or layers. Change those in AWS.
 - **Production deploys pause for approval.** The jobs for `main` use the `production` GitHub environment, whose required reviewers are set under Settings > Environments. Approve the run in the Actions tab.
-- Changes outside the four folders (`scripts/`, `notebooks/`, `mysql_code/`, `monday_api/`, docs, tests) are not deployed. A push that only touches those does nothing.
+- Changes outside the four folders (`scripts/`, `notebooks/`, `mysql_code/`, docs, tests) are not deployed. A push that only touches those does nothing.
 - Watch the run in the repo's Actions tab. A job that fails at "Wait for update to complete" means the function update itself failed. Check the function in AWS.
-- `monday_api/` is a shared library but is **not** inside a Lambda folder. The deploy zips each Lambda folder on its own, so a Lambda can't import `monday_api/` as is. Anything a Lambda needs has to be moved into its folder or provided by a layer.
+- `monday_api/` lives inside `monday_studies_board_lambda/` for this reason: the deploy zips each Lambda folder on its own, so shared code a Lambda imports has to be inside that folder. The local script `scripts/sync_monday_studies_board.py` imports it from there.
 - `query_progress_tracker_table_lambda/` and `mds_data_sync/mds_data_sync_lambda/` are not in the workflow. Deploy those by hand.
 
 ## Test and production are different
@@ -68,7 +68,7 @@ Merging to `develop` is safe because the test Lambdas write to different places.
 
 When you add a table, decide its production home and add it to `TABLE_PRODUCTION_DB`. Otherwise it silently stays in `tempspace` in production.
 
-The Monday board Lambdas only write files to S3. Nothing in the repo's Lambdas writes to monday.com. Changes to a board are made by running a script from `scripts/` by hand. Use `sync_monday_studies_board.py` in its default dry-run mode first, and expect to be asked for `--allow-production` before it touches the production board.
+`monday_package_board` only writes files to S3. `monday_studies_board` also syncs the studies board through the monday.com API when `MONDAY_BOARD_ID` is set, and writes only when `APPLY=true`. It refuses the production board unless `ALLOW_PRODUCTION_BOARD=true`. Keep the test function on the sandbox board. The same sync can be run by hand with `scripts/sync_monday_studies_board.py`, a dry run by default (`--apply` to write, and `--allow-production` for the production board). The settings are listed in `monday_studies_board_lambda/monday_api/README.md`.
 
 ## Lambda conventions
 

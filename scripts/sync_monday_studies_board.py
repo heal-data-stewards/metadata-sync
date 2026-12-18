@@ -29,14 +29,16 @@ import pandas as pd
 from dotenv import load_dotenv
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "monday_studies_board_lambda")]
+sys.path[:0] = [str(REPO_ROOT / "monday_studies_board_lambda")]
 
 from monday_api import MondayAPIError, MondayClient, apply_plan, check_plan  # noqa: E402
 from studies_sync import (  # noqa: E402
     DEFAULT_MISSING_GROUP,
     DEFAULT_NEW_GROUP,
+    PRODUCTION_BOARD_IDS,
     build_plan,
     default_config,
+    needs_a_look,
     reports,
 )
 
@@ -44,9 +46,6 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", stream=sys.stdout
 )
 logger = logging.getLogger(__name__)
-
-# Boards that --apply will not touch without --allow-production.
-PRODUCTION_BOARD_IDS = {"1953661502"}  # HEAL Studies
 
 
 def read_new_board(path: Path) -> pd.DataFrame:
@@ -116,7 +115,8 @@ def main(board_id, new_board, output_dir, do_apply, limit, new_group, missing_gr
         board, plan, data, email_updates = build_plan(client, board_id, new_df, config)
 
         logger.info("---- STEP 2: Writing reports")
-        write_reports(out_dir, reports(plan, data, email_updates))
+        needs_look = needs_a_look(data, plan)
+        write_reports(out_dir, {**reports(plan, data, email_updates), "needs_a_look.csv": needs_look})
         data.to_excel(out_dir / "MondayStudiesBoard_FINAL.xlsx", index=False)
 
         for name, value in plan.summary().items():
@@ -125,6 +125,10 @@ def main(board_id, new_board, output_dir, do_apply, limit, new_group, missing_gr
             logger.info("Cells to update, by column:\n%s", plan.updates["column"].value_counts().to_string())
         if len(plan.skipped):
             logger.warning("Skipped, by reason:\n%s", plan.skipped["reason"].value_counts().to_string())
+        for column, labels in plan.labels_to_create.items():
+            logger.info("Label(s) to be created on '%s': %s", column, ", ".join(labels))
+        if len(needs_look):
+            logger.warning("Needs a look (%d):\n%s", len(needs_look), needs_look.to_string(index=False))
         if plan.data_columns_not_written:
             logger.info("Columns never written: %s", "; ".join(plan.data_columns_not_written))
         for title in (new_group, missing_group):
@@ -142,7 +146,8 @@ def main(board_id, new_board, output_dir, do_apply, limit, new_group, missing_gr
             raise click.ClickException("Not applying -- see the errors above.")
 
         logger.info("---- STEP 3: Applying to board '%s'", board.name)
-        log = apply_plan(client, board, plan, config, limit=limit)
+        result = apply_plan(client, board, plan, config, limit=limit)
+        log = result.log
         log_file = out_dir / f"apply_log_{datetime.now():%H%M%S}.csv"
         log.to_csv(log_file, index=False)
         failed = int((log["status"] == "error").sum())

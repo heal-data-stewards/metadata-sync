@@ -8,14 +8,19 @@ import pytest
 import requests
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT), str(ROOT / "monday_studies_board_lambda")]
+sys.path[:0] = [str(ROOT / "monday_studies_board_lambda")]
 
 from monday_api import (  # noqa: E402
     Board, Column, Item, MondayAPIError, MondayClient, MondayDailyLimitError,
     apply_plan, board_to_dataframe, check_plan, plan_sync,
 )
+import time  # noqa: E402
+from decimal import Decimal  # noqa: E402
+from datetime import date  # noqa: E402
 from monday_api.columns import canonical, encode  # noqa: E402
-from studies_sync import backfill_emails, default_config  # noqa: E402
+from studies_sync import (  # noqa: E402
+    SyncRefused, backfill_emails, default_config, format_sync_message, needs_a_look, run_board_sync,
+)
 
 BOARD = Board(
     id="1",
@@ -193,16 +198,36 @@ def sample_plan():
     return plan_sync(BOARD, items, new_data({"key": "HDP1"}, {"key": "HDP2"}), default_config())
 
 
-def test_apply_creates_missing_groups_then_writes():
+def test_apply_creates_missing_groups_then_writes_new_items_first():
     client = FakeClient()
-    log = apply_plan(client, BOARD, sample_plan(), default_config())
-    assert [c[0] for c in client.calls] == ["group", "group", "update", "create", "move"]
-    assert (log["status"] == "ok").all()
+    result = apply_plan(client, BOARD, sample_plan(), default_config())
+    assert [c[0] for c in client.calls] == ["group", "group", "create", "move", "update"]
+    assert (result.log["status"] == "ok").all() and not result.stopped and result.remaining == 0
 
 
 def test_apply_carries_on_after_a_failed_write():
-    log = apply_plan(FakeClient(fail_on="update"), BOARD, sample_plan(), default_config())
-    assert log["status"].tolist() == ["error", "ok", "ok"]
+    result = apply_plan(FakeClient(fail_on="update"), BOARD, sample_plan(), default_config())
+    assert result.log["status"].tolist() == ["ok", "ok", "error"] and result.failed == 1
+
+
+def test_apply_stops_when_out_of_time_and_says_what_is_left():
+    client = FakeClient()
+    result = apply_plan(client, BOARD, sample_plan(), default_config(), deadline=time.monotonic() - 1)
+    assert [c[0] for c in client.calls] == ["group", "group"]   # groups only, no item writes
+    assert result.stopped == "deadline" and result.attempted == 0 and result.remaining == 3
+
+
+def test_apply_stops_part_way_through():
+    ticks = iter([0, 0, 100])   # third write finds the deadline passed
+    real = time.monotonic
+    time.monotonic = lambda: next(ticks)
+    try:
+        client = FakeClient()
+        result = apply_plan(client, BOARD, sample_plan(), default_config(), deadline=50)
+    finally:
+        time.monotonic = real
+    assert [c[0] for c in client.calls][-2:] == ["create", "move"]
+    assert result.stopped == "deadline" and result.attempted == 2 and result.remaining == 1
 
 
 # ---------------------------------------------------------------------------
@@ -267,3 +292,115 @@ def test_get_items_follows_cursor():
     )
     items = make_client(session, []).get_items("1")
     assert [i.id for i in items] == ["1", "2"] and items[0].values == {"c": ""}
+
+
+# ---------------------------------------------------------------------------
+# Labels the run would create
+# ---------------------------------------------------------------------------
+
+def test_missing_labels_are_listed_only_when_creation_is_on():
+    items = [item("10", "HDP1", c_year="2023")]
+    data = new_data({"key": "HDP1", "Award Year": "2027"}, {"key": "HDP2", "Award Year": "2028"})
+    plan = plan_sync(BOARD, items, data, default_config(create_missing_labels=True))
+    assert plan.labels_to_create == {"Award Year": ["2027", "2028"]}
+    assert plan.summary()["labels_to_create"] == 2
+    off = plan_sync(BOARD, items, data, default_config())
+    assert off.labels_to_create == {} and len(off.skipped) == 2
+
+
+# ---------------------------------------------------------------------------
+# Values straight from MySQL (not via an xlsx round trip)
+# ---------------------------------------------------------------------------
+
+def test_typed_values_plan_the_same_as_text():
+    items = [item("10", "HDP1", c_year="2023", c_fund="100", c_end="2024-01-31")]
+    text = new_data({"key": "HDP1", "Total Funded": "100.0", "Project End date": "2024-01-31"})
+    typed = new_data({"key": "HDP1", "Total Funded": Decimal("100.00"), "Project End date": date(2024, 1, 31)})
+    assert plan_sync(BOARD, items, typed, default_config()).updates.empty
+    assert plan_sync(BOARD, items, text, default_config()).updates.empty
+    typed.loc[0, "Total Funded"] = float("nan")
+    assert plan_sync(BOARD, items, typed, default_config()).updates["column"].tolist() == ["Total Funded"]
+
+
+# ---------------------------------------------------------------------------
+# Records that need a look
+# ---------------------------------------------------------------------------
+
+def test_needs_a_look_flags_untitled_new_studies_and_tag_like_summaries():
+    BOARD_T = Board("1", "T", {"G": "g"}, [Column("name", "Name", "name"), Column("t", "Title", "text"),
+                                           Column("s", "Summary", "text")])
+    data = pd.DataFrame([
+        {"key": "NEW1", "Title": "-", "Summary": "ok"},
+        {"key": "NEW2", "Title": "Has one", "Summary": "ok"},
+        {"key": "OLD1", "Title": "-", "Summary": "to mal<e sure"},
+        {"key": "OLD2", "Title": "-", "Summary": "a < b and c > d"},
+    ])
+    plan = plan_sync(BOARD_T, [item("1", "OLD1"), item("2", "OLD2")], data, default_config())
+    found = needs_a_look(data, plan)
+    assert found[["key", "column"]].values.tolist() == [["NEW1", "Title"], ["OLD1", "Summary"]]
+
+
+# ---------------------------------------------------------------------------
+# A whole run
+# ---------------------------------------------------------------------------
+
+class BoardClient(FakeClient):
+    def __init__(self, items, fail_on=None):
+        super().__init__(fail_on)
+        self._items = items
+
+    def get_board(self, board_id):
+        return BOARD
+
+    def get_items(self, board_id, column_ids=None):
+        return self._items
+
+
+def run_data():
+    items = [item("10", "HDP1", c_year="2023", c_fund="100"), item("11", "GONE")]
+    return items, new_data({"key": "HDP1", "Total Funded": "250"}, {"key": "HDP2"})
+
+
+def test_dry_run_changes_nothing():
+    items, data = run_data()
+    client = BoardClient(items)
+    run = run_board_sync(client, "5", data, default_config(), apply=False, max_move_fraction=1)
+    assert client.calls == [] and run.dry_run and run.applied is None
+    assert len(run.plan.update_values) == 1
+
+
+def test_apply_refuses_the_production_board_without_opt_in():
+    items, data = run_data()
+    client = BoardClient(items)
+    with pytest.raises(SyncRefused):
+        run_board_sync(client, "1953661502", data, default_config(), apply=True)
+    assert client.calls == []
+    run_board_sync(client, "1953661502", data, default_config(), apply=False)   # reading is fine
+
+
+def test_apply_is_withheld_when_the_plan_looks_wrong():
+    items = [item(str(i), f"K{i}") for i in range(10)]
+    client = BoardClient(items)
+    run = run_board_sync(client, "5", new_data({"key": "K0"}), default_config(), apply=True)
+    assert run.problems and run.applied is None and client.calls == []
+    assert "NOT applied" in format_sync_message(run)
+
+
+def test_message_reports_counts_labels_and_what_is_left():
+    items, data = run_data()
+    data.loc[1, "Award Year"] = "2030"
+    config = default_config(create_missing_labels=True)
+    run = run_board_sync(BoardClient(items), "5", data, config, apply=True, max_move_fraction=1)
+    text = format_sync_message(run, "s3://bucket/reports/")
+    assert "applied" in text and "Updated: 1 studies (1 cells)" in text
+    assert "Added: 1 new studies (group 'To be Added')" in text
+    assert "Marked for deletion: 1 (group 'To be Deleted')" in text
+    assert "Labels created: Award Year: 2030" in text and "s3://bucket/reports/" in text
+
+    out_of_time = run_board_sync(BoardClient(items), "5", data, config, apply=True, max_move_fraction=1,
+                                 deadline=time.monotonic() - 1)
+    text = format_sync_message(out_of_time)
+    assert "Ran out of time: 3 writes left" in text and "Updated: 0 studies" in text
+
+    dry = format_sync_message(run_board_sync(BoardClient(items), "5", data, config, max_move_fraction=1))
+    assert "dry run" in dry and "To update: 1 studies" in dry and "Labels to create" in dry
